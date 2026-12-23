@@ -17,6 +17,8 @@ cp -a "$HOME/.opencode/skills" home/.opencode/
 cp -a "$HOME/.config/git/hooks/post-commit" home/.config/git/hooks/
 cp -a "$HOME/.config/systemd/user/git-autopush.service" home/.config/systemd/user/
 cp -a "$HOME/.config/systemd/user/git-autopush.timer" home/.config/systemd/user/
+cp -a "$HOME/.config/caveman" home/.config/
+cp -a "$HOME/.config/ponytail" home/.config/
 cp -a "$HOME/.local/bin/git-autopush-all" home/.local/bin/
 cp -a "$HOME/.local/bin/websearch" home/.local/bin/
 cp -a "$HOME/.local/bin/helium-agent" home/.local/bin/

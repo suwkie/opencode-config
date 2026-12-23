@@ -1,7 +1,7 @@
 ---
 description: Produces competing options when a decision is blocked or ideas are requested. Spawn only for "what are my options" — not for how-to or debugging questions.
 mode: subagent
-model: opencode-go/claude-haiku-5-5
+model: opencode-go/hy4-flash
 steps: 34
 permissions:
   - action: edit

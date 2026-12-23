@@ -1,0 +1,58 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    "opencode-mem@latest",
+    "@dietrichgebert/ponytail",
+    "@cortexkit/opencode-magic-context",
+    "opencode-auto-resume",
+    "@slkiser/opencode-quota"
+  ],
+  "mcp": {
+    "cloudflare": {
+      "type": "remote",
+      "url": "https://mcp.cloudflare.com/mcp",
+      "enabled": true,
+      "oauth": {}
+    },
+    "servers": {
+      "browse": {
+        "type": "local",
+        "command": [
+          "/home/suwkie/.local/bin/browse",
+          "mcp"
+        ],
+        "cwd": "~",
+        "pool": true,
+        "environment": {
+          "OPENCODE_BROWSER_RUNTIME": "auto-update"
+        }
+      },
+      "robloxstudio": {
+        "type": "local",
+        "command": [
+          "npx",
+          "-y",
+          "@chrrxs/robloxstudio-mcp@latest",
+          "--auto-install-plugin"
+        ],
+        "environment": {
+          "MCP_PLUGINS_DIR": "/home/suwkie/.var/app/org.vinegarhq.Vinegar/data/vinegar/appdata/Roblox/Plugins"
+        }
+      },
+      "rea": {"environment":{"GHIDRA_INSTALL_DIR":"/home/suwkie/.local/opt/ghidra_12.2_PUBLIC","JAVA_HOME":"/home/suwkie/Applications/jdk25","REA_APKTOOL_COMMAND":"/home/suwkie/.local/bin/apktool","REA_JADX_MCP_JAR":"/home/suwkie/.local/opt/jadx/jadx-headless-mcp-0.8.0-all.jar"},
+        "type": "local",
+        "command": [
+          "/usr/bin/node",
+          "/home/suwkie/.npm/_npx/af752b90495482d7/node_modules/.bin/rea",
+          "mcp"
+        ],
+        "disabled": false
+      }
+    }
+  },
+  "default_agent": "orchestrator",
+  "provider": {
+    "opencode-go": {},
+    "opencode": {}
+  }
+}

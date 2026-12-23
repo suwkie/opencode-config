@@ -4,9 +4,10 @@ Portable snapshot of my OpenCode setup, kept private. Restore with `./install.sh
 
 ## What's here
 
-    home/.config/opencode/          config, AGENTS.md routing rules, 21 skills, commands, graphify plugin
-    home/.agents/skills/            22 Cloudflare skills
-    home/.opencode/skills/          context7, task-management
+    home/.config/opencode/          config, AGENTS.md routing rules, 23 skills, commands, plugins
+    home/.config/caveman/           caveman default mode (caveman)
+    home/.config/ponytail/          ponytail default mode (full)
+    home/.agents/skills/            ask-ui, caveman, ponytail (Codex)
     home/.config/git/hooks/         global post-commit auto-push hook
     home/.config/systemd/user/      git-autopush timer (retries failed pushes every 15 min)
     home/.local/bin/                git-autopush-all
