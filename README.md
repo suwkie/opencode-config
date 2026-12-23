@@ -4,10 +4,14 @@ Portable snapshot of my OpenCode setup, kept private. Restore with `./install.sh
 
 ## What's here
 
-    home/.config/opencode/          config, AGENTS.md routing rules, 23 skills, commands, plugins
+    home/.config/opencode/          config, AGENTS.md routing rules, 26 skills, commands, plugins
     home/.config/caveman/           caveman default mode (caveman)
     home/.config/ponytail/          ponytail default mode (full)
     home/.agents/skills/            ask-ui, caveman, ponytail (Codex)
+
+Plugins loaded by OpenCode 2: `./plugins/caveman`, `@dietrichgebert/ponytail`,
+`context-mode` (+ MCP entry pointing at `~/.local/lib/node_modules/context-mode/server.mjs`).
+After restore, reinstall the context-mode CLI: `npm i -g --prefix ~/.local context-mode && context-mode setup --yes --agents opencode`.
     home/.config/git/hooks/         global post-commit auto-push hook
     home/.config/systemd/user/      git-autopush timer (retries failed pushes every 15 min)
     home/.local/bin/                git-autopush-all

@@ -12,6 +12,20 @@
     "./plugins/caveman"
   ],
   "plugins": [
-    "@dietrichgebert/ponytail"
-  ]
+    "@dietrichgebert/ponytail",
+    "context-mode",
+    "opencode-antigravity-acp"
+  ],
+  "mcp": {
+    "context-mode": {
+      "type": "local",
+      "command": [
+        "/usr/bin/node",
+        "/home/suwkie/.local/lib/node_modules/context-mode/server.mjs",
+        "--agent",
+        "opencode"
+      ],
+      "enabled": true
+    }
+  }
 }
