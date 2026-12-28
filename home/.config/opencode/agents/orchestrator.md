@@ -1,7 +1,7 @@
 ---
 description: Plans, delegates to the specialist agents, and verifies. Implements only what no specialist owns.
 mode: primary
-model: opencode-go/deepseek-v4.1-flash
+model: google-vertex/gemini-4-neon#low
 permissions:
   - action: shell
     resource: "rm -rf *"

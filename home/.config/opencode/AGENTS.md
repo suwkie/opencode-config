@@ -44,7 +44,7 @@ Give each subagent the full task, paths, and constraints — it starts with no c
 
 Implementation dispatches carry five things, or you get a guess back: the goal; the exact files or area; the constraint that must not break; the command that proves it works; and "stop with BLOCKED if the code cannot settle it". Parallel `implementer` runs only on disjoint file sets — overlap is a merge conflict you created. You still read the diff, run the verification yourself, and deliver.
 
-### Parallel development: 2–4 implementers, one turn
+### Parallel development: up to 15 implementers, one turn
 
 Speed comes from independent lanes, not from more agents on the same file. Split before dispatching:
 
@@ -53,7 +53,7 @@ Speed comes from independent lanes, not from more agents on the same file. Split
 3. **Dispatch together.** All lanes go out as separate `subagent` calls in the same turn — they run at the same time. Each prompt repeats the shared context: repo path, the contract file, the lane's files, the lane's own narrow check, the BLOCKED clause. A child sees none of the other lanes.
 4. **Narrow checks per lane, full suite once.** Each lane runs only what proves its own change: its test file, a compile, a type check. Nobody runs the whole suite or a dev server while another lane is writing — ports, build dirs and databases collide. You run the full suite and the build after every lane returns.
 5. **Integrate and repair serially.** Read all diffs together, look for the seam: a type both lanes assumed differently, a call one lane renamed. Seam fixes are yours; a wrong lane goes back with the failure, not with the whole task.
-6. **Four is the ceiling.** More lanes than 4 mostly multiply review cost. If lanes genuinely must touch one file, or the work is one file deep, it is one lane — say so instead of faking parallelism. For overlapping lanes use separate git worktrees, merge them yourself.
+6. **Fifteen is the ceiling.** Up to 15 independent lanes can run in one turn when file ownership is disjoint. If lanes genuinely must touch one file, or the work is one file deep, it is one lane — say so instead of faking parallelism. For overlapping lanes use separate git worktrees, merge them yourself.
 
 ## Answer style
 

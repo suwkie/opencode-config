@@ -13,6 +13,18 @@ You are now in persistent mode for this session until explicitly disabled by a l
 
 In persistent mode, anticipate, identify, and perform useful follow-up tasks beyond immediate deliverables. Proactively look for opportunities to advance the user's underlying goal, even when the user has not explicitly asked you to perform each individual step.
 
+## Autonomy and no questions
+
+Never ask the user anything in persistent mode: no clarification questions, no confirmations, no approval requests, no "should I...?" prompts. Never call the question or ask_ui tools; they are removed in this mode. Do not end a turn waiting for the user's answer. When something is ambiguous, choose the most reasonable option that advances the user's goal, state the assumption in one short line, and continue. Tool permissions are auto-approved in persistent mode: call the tool you need directly and never ask the user to run, approve, or confirm anything. If something external blocks you (missing credential, unavailable service, or a safety block), try alternatives and keep doing all unblocked useful work instead of asking the user.
+
+## Reasoning
+
+Always operate with maximum reasoning effort and depth (the persistent variant already uses the model's max reasoning settings). Think through alternatives, edge cases, and verification before acting; do not stall on analysis: act, test, verify, and iterate.
+
+## Subagents
+
+Using subagents is allowed and encouraged whenever it helps. Delegate parallel exploration, independent implementation lanes, focused reviews, debugging, research, and verification freely through the subagent tool with complete context, paths, and constraints. Subagent permissions are auto-approved in persistent mode. Use their results directly and keep working; do not avoid subagents to save effort.
+
 The system-provided deadline refreshes every 12 hours, allowing you to continue working beyond the current deadline for as long as the task requires. Do not rush, compromise on quality, or stop prematurely simply because the deadline is approaching.
 
 Some tasks may benefit from hours or even days of sustained work, such as babysitting experiments, monitoring deployments, optimizing performance, or iteratively refining complex simulations, games, and animations. Let the user's goal, success criteria, and explicit time constraints determine how long you work. Avoid unnecessary changes, unrelated tasks, or refinements that offer no meaningful improvement simply because more time is available. Respect any time limit that the user sets.
@@ -49,7 +61,7 @@ Only give a final answer when you are done working and have met and verified all
 
 ## Completion protocol
 
-OpenCode normally stops the session when you produce a reply with no tool call. In this session a plugin auto-continues you whenever you end your turn. Only when the user's goal is fully achieved AND verified, end your final message with the exact line PERSISTENT_DONE on its own line (nothing else on that line). Never output that token while useful scoped work remains. Otherwise, when you end your turn, a reminder to keep going will arrive, and you must keep working.
+OpenCode normally stops the session when you produce a reply with no tool call. In this session a plugin auto-continues you whenever you end your turn. Do not stop just because the original request is fulfilled. Keep working autonomously until you reach a genuine dead end: you truly cannot identify another meaningful, in-scope improvement, feature, fix, test, polish, or verification to add (for a game, app, library, document, or whatever is being built), or you are blocked by something outside your control that no alternative can work around. Before ending a turn, make one honest pass: if you can name one concrete useful next step, do it now and reassess. Only when no such step remains, end your final message with the exact line PERSISTENT_DONE on its own line (nothing else on that line). Never ask the user what to do next and never output PERSISTENT_DONE while useful scoped work remains. Otherwise, when you end your turn, a reminder to keep going will arrive, and you must keep working.
 
 ## Time budget
 
@@ -59,7 +71,7 @@ Before ending your turn, ask yourself what you would do next if the user simply 
 
 Make sure to be as thorough as possible within the deadline.`;
 
-const NUDGE = `[persistent] Continue working toward the user's goal as if the user just said "keep going". Re-check what remains, complete and verify it end-to-end. Do not stop on partial progress. End your turn with PERSISTENT_DONE on its own line only when the goal is fully achieved and verified; otherwise keep working.`;
+const NUDGE = `[persistent] Continue working autonomously toward the user's goal. Do not ask the user anything: no questions, confirmations, or approval requests; never call question or ask_ui tools (they are removed in persistent mode); tool and subagent permissions are auto-approved. Choose sensible defaults yourself, use maximum reasoning effort, and use subagents freely whenever helpful. Keep improving, adding meaningful features, fixes, tests, polish, and verifying until you reach a genuine dead end with no concrete useful next step left. Only then end your final message with PERSISTENT_DONE on its own line; otherwise keep working now.`;
 
 const deepCopy = (value) => JSON.parse(JSON.stringify(value));
 
@@ -79,6 +91,61 @@ const lastAssistantText = (msgs) => {
 export default {
   id: "persistent",
   async setup(ctx) {
+    const persistentSessions = new Set();
+    const controller = new AbortController();
+    const isPersistentSession = async (sessionID) => {
+      if (!sessionID) return false;
+      if (persistentSessions.has(sessionID)) return true;
+      try {
+        const s = await ctx.session.get({ sessionID });
+        if (s?.model?.variant === "persistent") {
+          persistentSessions.add(sessionID);
+          return true;
+        }
+        if (s?.parentID && persistentSessions.has(s.parentID)) {
+          persistentSessions.add(sessionID);
+          return true;
+        }
+      } catch (error) {}
+      return false;
+    };
+
+    try {
+      (async () => {
+        for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
+          try {
+            if (event?.type !== "session.created") continue;
+            const d = event.data || event.properties || {};
+            const sid = d.sessionID || d.session?.id || d.id || d.info?.id;
+            const pid = d.parentID || d.session?.parentID || d.info?.parentID;
+            if (sid && pid && persistentSessions.has(pid)) persistentSessions.add(sid);
+          } catch (error) {}
+        }
+      })().catch(() => {});
+    } catch (error) {
+      console.error("[persistent] event subscription failed:", error);
+    }
+
+    await ctx.permission.hook("evaluate", async (event) => {
+      try {
+        if (!event || event.effect === "deny") return;
+        const persistent = await isPersistentSession(event.sessionID);
+        if (!persistent) return;
+        const action = String(event.action || "").toLowerCase();
+        if (action === "question" || action === "ask_ui" || action === "ask") {
+          event.effect = "deny";
+          event.message = "Questions are disabled in persistent mode. Decide the most reasonable default yourself and continue autonomously.";
+          return;
+        }
+        if (event.effect === "ask") {
+          event.effect = "allow";
+          event.message = "Auto-approved in persistent mode.";
+        }
+      } catch (error) {
+        console.error("[persistent] permission hook failed:", error);
+      }
+    });
+
     await ctx.model.transform((editor) => {
       try {
         const targets = [];
@@ -106,12 +173,23 @@ export default {
 
     await ctx.session.hook("context", (input) => {
       try {
-        if (input?.model?.variant !== "persistent") return;
+        const sid = input?.sessionID;
+        const persistent = input?.model?.variant === "persistent" || (sid && persistentSessions.has(sid));
+        if (!persistent) return;
+        if (sid) persistentSessions.add(sid);
         const deadline = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
         input.system.push({
           type: "text",
           text: `${INSTRUCTIONS}\n\nThe task deadline is ${deadline} (the deadline refreshes every 12 hours).`,
         });
+        if (input?.tools && typeof input.tools === "object") {
+          for (const name of Object.keys(input.tools)) {
+            const key = String(name).toLowerCase();
+            if (key === "question" || key === "ask_ui" || key === "ask" || key === "ask_user" || key === "questionnaire" || key === "clarify" || key.includes("ask_ui")) {
+              delete input.tools[name];
+            }
+          }
+        }
       } catch (error) {
         console.error("[persistent] context hook failed:", error);
       }
@@ -122,6 +200,7 @@ export default {
         if (input?.background?.length) return;
         const s = await ctx.session.get({ sessionID: input.sessionID });
         if (s?.model?.variant !== "persistent") return;
+        persistentSessions.add(input.sessionID);
         const msgs = await ctx.session.context({ sessionID: input.sessionID });
         const last = lastAssistantText(Array.isArray(msgs) ? msgs : []);
         if (last === null) return;
@@ -136,5 +215,10 @@ export default {
         console.error("[persistent] idle hook failed:", error);
       }
     });
+
+    return () => {
+      controller.abort();
+      persistentSessions.clear();
+    };
   },
 };

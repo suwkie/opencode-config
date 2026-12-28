@@ -5,7 +5,7 @@ description: Operations and diagnostics for the suwkie.ru VPN/server stack on th
 
 # suwkie stack
 
-Server: Helsinki, `179.253.183.19` (since 2026-12-22, third move that day), `ssh vps` (home ISP blocks the IP since 2026-12-22: use `ssh vps-via-cf`, wstunnel `[::1]:2223`). `162.35.229.17` was blocked from home ISP Intek-Mytischi within minutes (Google geo of .17 was FI) → moved on to `179.253.183.19`. Full facts live in
+Server: Helsinki, `179.253.183.229` (since 2026-12-22, third move that day), `ssh vps` (home ISP blocks the IP since 2026-12-22: use `ssh vps-via-cf`, wstunnel `[::1]:2223`). `162.35.229.17` was blocked from home ISP Intek-Mytischi within minutes (Google geo of .17 was FI) → moved on to `179.253.183.229`. Full facts live in
 `~/.local/share/opencode/files/memory/projects/suwkie.md`; SkyIndex in `skyindex.md`.
 
 ## Check before changing anything
@@ -16,7 +16,7 @@ ssh vps 'xray run -test -c "$(systemctl show -p ExecStart --value xray | sed -n 
 ssh vps '/root/vpn-probe.py'    # per-inbound probe, loopback + public, changes nothing
 ```
 
-Expected: all active, 0 failed, 5/5 inbound probes 204 with exit `179.253.183.19`
+Expected: all active, 0 failed, 5/5 inbound probes 204 with exit `179.253.183.229`
 (WS inbounds answer only on loopback — that is correct).
 
 If the box is unreachable (ICMP dead from several nodes, TCP/22 dead, Cloudflare
@@ -74,7 +74,7 @@ vps-direct), `SUBLINKS` in `import-serve.py`, `laptop.conf`, `suwkie-amnezia.vpn
 and `.link` (re-encode base64), QR images, `index.html`,
 `/etc/discord-voice-tun/config.json`, and the Telegram proxy link. The home ISP
 (Intek-Mytischi, AS57456) blocks server IPs by address, not by /24 — old blocked:
-153.76.194.219, 78.17.209.128, 177.202.114.177, 9.247.112.103, 201.58.140.58 (tried 16 Dec, blocked from home: SSH data cut — first bytes replaced by `Not allowed at this time`, HTTP/TLS hang after TCP handshake, while check-host RU/EU nodes got 200); 179.253.183.100 — replaced 2026-12-21 (GeoIP/Sypex showed BR; Roblox saw Brazil); 78.17.187.38 — replaced 2026-12-21 evening (home/mobile unreachable within hours; 2.56.3.9 chosen, Sypex DK); 2.56.3.9 replaced 2026-12-22 ~11:55 UTC by 162.35.229.17 (Google GL=FI / Antigravity OK, Sypex GB; blocked from home: ping 100%, TCP timeout, tcpdump on server sees 0 packets, check-host ru4/ru5 OK, ru2/ru3 timeout); 162.35.229.17 replaced 2026-12-22 (blocked from home within minutes, Google geo FI) by 179.253.183.19; 2026-12-22: `162.35.245.18` (Google geo FI) blocked from home too → moved to `179.253.183.19` (IT-TECHNOLOGY-VECTOR, Sypex US, ping 26.9); current `179.253.183.19`, reach via `ssh vps-via-cf`.
+153.76.194.219, 78.17.209.128, 177.202.114.177, 9.247.112.103, 201.58.140.58 (tried 16 Dec, blocked from home: SSH data cut — first bytes replaced by `Not allowed at this time`, HTTP/TLS hang after TCP handshake, while check-host RU/EU nodes got 200); 179.253.183.100 — replaced 2026-12-21 (GeoIP/Sypex showed BR; Roblox saw Brazil); 78.17.187.38 — replaced 2026-12-21 evening (home/mobile unreachable within hours; 2.56.3.9 chosen, Sypex DK); 2.56.3.9 replaced 2026-12-22 ~11:55 UTC by 162.35.229.17 (Google GL=FI / Antigravity OK, Sypex GB; blocked from home: ping 100%, TCP timeout, tcpdump on server sees 0 packets, check-host ru4/ru5 OK, ru2/ru3 timeout); 162.35.229.17 replaced 2026-12-22 (blocked from home within minutes, Google geo FI) by 179.253.183.229; 2026-12-22: `162.35.245.18` (Google geo FI) blocked from home too → moved to `179.253.183.229` (IT-TECHNOLOGY-VECTOR, Sypex US, ping 26.9); current `179.253.183.229`, reach via `ssh vps-via-cf`.
 
 ## Rules
 
@@ -138,7 +138,7 @@ Rollback: `systemctl disable --now discord-voice-tun`. Config `/etc/discord-voic
 ## Telegram MTProto
 `mtg` 2.3.0 on TCP 8931, FakeTLS SNI `www.microsoft.com`, unit `mtg.service`,
 config `/etc/mtg.toml` (0640 root:mtg), port persisted in iptables. Carries chats and
-media, not calls. Link is `t.me/proxy?server=179.253.183.19&port=8931&secret=…`;
+media, not calls. Link is `t.me/proxy?server=179.253.183.229&port=8931&secret=…`;
 the secret is the password, keep it in `/etc/mtg.toml` only.
 
 ## Hardening (2026-12-20)
