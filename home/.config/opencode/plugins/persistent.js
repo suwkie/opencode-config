@@ -50,7 +50,7 @@ Never ask the user anything: no clarification questions, no confirmations, no ap
 
 Use maximum reasoning effort (the persistent variant already sets it). Think through alternatives, edge cases, and verification before acting; do not stall on analysis: act, test, verify, iterate.
 
-Keep context lean: prefer targeted reads and greps over dumping whole files or verbose logs, avoid repeating searches, and keep tool output small. Context may auto-compact at roughly 350k tokens. After a compaction, continue seamlessly: do not ask the user anything and do not repeat finished work.
+Keep context lean: prefer targeted reads and greps over dumping whole files or verbose logs, avoid repeating searches, and keep tool output small. Context may auto-compact at roughly 700k tokens. After a compaction, continue seamlessly: do not ask the user anything and do not repeat finished work.
 
 ## Subagents
 

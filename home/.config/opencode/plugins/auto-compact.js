@@ -2,11 +2,11 @@
 //
 // Watches `session.step.ended` events, computes the context size the next request would
 // carry (input + output + reasoning + cache read + cache write) and requests a compaction
-// once it reaches THRESHOLD (default 350k). A session-level in-flight/interval guard keeps
+// once it reaches THRESHOLD (default 700k). A session-level in-flight/interval guard keeps
 // it from stacking compaction requests or looping on a failed/ineffective compaction.
 import { gunzipSync, gzipSync } from "node:zlib";
 
-const DEFAULT_THRESHOLD = 350000;
+const DEFAULT_THRESHOLD = 700000;
 const MIN_INTERVAL_MS = 20000;
 const COMPACTION_MARKER = "<!-- compaction-boost -->";
 const COMPACTION_MIN_TOKENS = 8000;
