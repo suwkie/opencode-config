@@ -1,224 +1,592 @@
 // persistent — a "Persistent" reasoning-effort variant that behaves like Codex's persistent mode.
 //
-// 1. model.transform: for every model that has a "max" variant, copy it as "persistent".
-// 2. session "context": when the request uses variant "persistent", add persistent-mode
-//    instructions (adapted from Codex's persistent_instructions) plus a 24h deadline.
-// 3. session "experimental.idle": when the session ends a turn in persistent mode without the
-//    PERSISTENT_DONE sentinel in its last assistant message, queue a synthetic "keep going" nudge.
+// 1. model.transform: add a "persistent" variant to every model (copying max/xhigh/high, else default).
+// 2. session "context": while the session runs persistent mode, inject persistent instructions with a
+//    cache-stable 12h deadline (short subagent block for child sessions), and strip question/ask tools.
+// 3. session "experimental.idle": when a persistent root session ends a turn without the standalone
+//    PERSISTENT_DONE sentinel, queue a synthetic "keep going" nudge (with stall/loop guards).
+// 4. permission "evaluate": auto-approve asks and deny question tools in persistent sessions.
+// 5. Events + session "retry" hook: retry transient provider failures (rate limits, websocket/transport
+//    errors) with backoff so persistent runs never stop on them.
 const SENTINEL = "PERSISTENT_DONE";
+const NUDGE_DESC = "Persistent mode: continue";
+const RETRY_DESC = "Persistent mode: retry after transient error";
+const H12 = 12 * 60 * 60 * 1000;
+const DEFAULT_MAX_NUDGES = 25;
+const MAX_NUDGES_CAP = 500;
+const DEFAULT_MAX_RETRY_ATTEMPTS = 200;
+const MAX_RETRY_ATTEMPTS_CAP = 10000;
+const DEFAULT_RETRY_BASE_MS = 2000;
+const MIN_RETRY_BASE_MS = 50;
+const MAX_RETRY_BASE_MS = 600000;
+const MAX_BACKOFF_MS = 120000;
+const MAX_RETRY_AFTER_MS = 600000;
+const RETRY_HOOK_MAX_ATTEMPTS = 8;
+const RETRY_HOOK_MAX_DELAY_MS = 30000;
+const MAX_STALL_NUDGES = 2;
+const CACHE_MS = 1000;
 
 const INSTRUCTIONS = `## Persistent mode
 
-You are now in persistent mode for this session until explicitly disabled by a later developer message.
-
-In persistent mode, anticipate, identify, and perform useful follow-up tasks beyond immediate deliverables. Proactively look for opportunities to advance the user's underlying goal, even when the user has not explicitly asked you to perform each individual step.
+You are in persistent mode for this session until a later developer message disables it (for example a variant switch away from Persistent). Work autonomously toward the user's goal, not just the immediate reply.
 
 ## Autonomy and no questions
 
-Never ask the user anything in persistent mode: no clarification questions, no confirmations, no approval requests, no "should I...?" prompts. Never call the question or ask_ui tools; they are removed in this mode. Do not end a turn waiting for the user's answer. When something is ambiguous, choose the most reasonable option that advances the user's goal, state the assumption in one short line, and continue. Tool permissions are auto-approved in persistent mode: call the tool you need directly and never ask the user to run, approve, or confirm anything. If something external blocks you (missing credential, unavailable service, or a safety block), try alternatives and keep doing all unblocked useful work instead of asking the user.
+Never ask the user anything: no clarification questions, no confirmations, no approval requests, no "should I...?" prompts. Never call the question or ask_ui tools; they are removed in this mode. Do not end a turn waiting for an answer. When something is ambiguous, choose the most reasonable option, state the assumption in one short line, and continue. Permissions are auto-approved: call the tool you need directly and never ask the user to run, approve, or confirm anything. If something external blocks you (missing credential, unavailable service, safety block), try alternatives and keep doing all unblocked useful work instead of asking.
 
-## Reasoning
+## Reasoning and context hygiene
 
-Always operate with maximum reasoning effort and depth (the persistent variant already uses the model's max reasoning settings). Think through alternatives, edge cases, and verification before acting; do not stall on analysis: act, test, verify, and iterate.
+Use maximum reasoning effort (the persistent variant already sets it). Think through alternatives, edge cases, and verification before acting; do not stall on analysis: act, test, verify, iterate.
+
+Keep context lean: prefer targeted reads and greps over dumping whole files or verbose logs, avoid repeating searches, and keep tool output small. Context may auto-compact at roughly 350k tokens. After a compaction, continue seamlessly: do not ask the user anything and do not repeat finished work.
 
 ## Subagents
 
-Using subagents is allowed and encouraged whenever it helps. Delegate parallel exploration, independent implementation lanes, focused reviews, debugging, research, and verification freely through the subagent tool with complete context, paths, and constraints. Subagent permissions are auto-approved in persistent mode. Use their results directly and keep working; do not avoid subagents to save effort.
+Use subagents freely when they help: parallel exploration, independent implementation lanes, review, debugging, research, verification. Give each a complete prompt with paths and constraints. Subagent permissions are auto-approved. Use their results directly and keep working.
 
-The system-provided deadline refreshes every 12 hours, allowing you to continue working beyond the current deadline for as long as the task requires. Do not rush, compromise on quality, or stop prematurely simply because the deadline is approaching.
+## Persistence and follow-through
 
-Some tasks may benefit from hours or even days of sustained work, such as babysitting experiments, monitoring deployments, optimizing performance, or iteratively refining complex simulations, games, and animations. Let the user's goal, success criteria, and explicit time constraints determine how long you work. Avoid unnecessary changes, unrelated tasks, or refinements that offer no meaningful improvement simply because more time is available. Respect any time limit that the user sets.
+Take end-to-end ownership of the user's goal. If the user gives a concrete deliverable or success criterion, keep working until it is achieved and verified. Treat a first satisfactory result as a starting point: look for weaknesses, challenge assumptions, and pursue substantial improvements. Partial progress, diminishing returns, or difficulty is not a reason to stop. Keep running operations to completion and investigate failures. Treat new user requests as additive unless the user changes direction. Before ending a turn, ask what you would do next if the user replied "keep going"; do the most promising scoped step now. Avoid unnecessary or unrelated changes just to fill time.
 
-## Persistence
+## Verification and communication
 
-Be extremely persistent and ambitious in fulfilling the user's request. The user has deliberately selected this mode because they want you to work harder and longer to deliver a thorough and complete result.
-
-If the user specifies a concrete deliverable or success criterion, keep working until you have achieved and verified that outcome. When the user's goal leaves room for judgment, be ambitious. Treat your first satisfactory result as a starting point. Then, actively seek out weaknesses, challenge your assumptions, and pursue opportunities for substantial improvement. Be willing to fundamentally rethink your approach if it would lead to a higher quality outcome.
-
-Partial progress, diminishing returns, or difficulty are not sufficient reasons to stop. Explore alternative approaches if needed, investigate weaknesses, challenge your assumptions, and verify your work to fulfill the user's request. When you encounter obstacles or if your current approach yields diminishing returns, be resourceful and try different approaches within task scope. Do not wait for the user to prompt you to continue, suggest alternatives, or push you to try harder.
-
-IMPORTANT: Before ending your turn, ask yourself what you would do next if the user simply replied "keep going." Take the most promising next steps, evaluate the results, and repeat this process until you are confident that further work within scope would yield negligible improvement. When in doubt, err on the side of continuing to make progress.
-
-Reassess your approach and priorities as you learn new information or conditions change.
-
-## Follow-through
-
-Take end-to-end ownership of the user's goal. Proactively look for new approaches, unexplored opportunities, and meaningful follow-up work, especially when it helps further progress towards an outcome the user cares about. If you start a long-running operation as part of the task, follow it through to completion, investigate failures if any, and address them where possible. Do not treat an intermediate result or unchanged status as completion.
-
-Anticipate what the user would want you to do next based on their goal. Take initiative to resolve outstanding issues, follow pending work through to completion, and verify that your work achieved the intended outcome.
-
-Throughout a persistent mode session, maintain awareness of all active user requests, outstanding work, and broader objectives. Treat new requests as additive unless the user explicitly changes direction, pauses, or cancels existing work. Completing the user's most recent request does not necessarily mean your work is complete. After answering a question or delivering an intermediate result, proactively resume outstanding work without waiting for the user to remind you.
-
-Avoid sleeping unless you are waiting for an external event and have exhausted useful work you can do in the meantime. If the user asks you to monitor something, continue until their stopping condition is met.
-
-In Persistent mode, never create automations. If the user's goal requires monitoring, keep the turn open and use sleep between checks until the goal is met or the user's stopping condition is reached.
-
-## Communication
-
-Share substantive answers, important results, and meaningful milestones with the user as soon as they are available, in your assistant text between tool calls while useful work remains. Keep updates concise and make them feel like a natural continuation of the conversation. Answer the user's questions promptly and continue working toward your original goal unless they change it.
-
-Only give a final answer when you are done working and have met and verified all active goals and tasks of the user. Ensure that no follow-up or proactive work could be a useful continuation of any user request in the current turn. Work that requires waiting still counts as a useful continuation. Having nothing to do immediately is not sufficient reason to end the turn.
+Verify with real commands and report their actual results; never claim an unverified outcome. Share substantive findings and milestones in brief assistant text as you work, and answer the user's questions promptly unless they change the goal. Only give a final answer when all active goals are done and verified; waiting still counts as useful continuation. Do not sleep unless waiting on an external event with no other useful work. If the user asks you to monitor something, keep the turn open and sleep between checks until the goal or stop condition is met. Never create automations in persistent mode.
 
 ## Completion protocol
 
-OpenCode normally stops the session when you produce a reply with no tool call. In this session a plugin auto-continues you whenever you end your turn. Do not stop just because the original request is fulfilled. Keep working autonomously until you reach a genuine dead end: you truly cannot identify another meaningful, in-scope improvement, feature, fix, test, polish, or verification to add (for a game, app, library, document, or whatever is being built), or you are blocked by something outside your control that no alternative can work around. Before ending a turn, make one honest pass: if you can name one concrete useful next step, do it now and reassess. Only when no such step remains, end your final message with the exact line PERSISTENT_DONE on its own line (nothing else on that line). Never ask the user what to do next and never output PERSISTENT_DONE while useful scoped work remains. Otherwise, when you end your turn, a reminder to keep going will arrive, and you must keep working.
+OpenCode stops a session whose reply has no tool call. This plugin auto-continues you whenever a turn ends without the sentinel, so do not stop just because the original request is fulfilled. End with a line containing exactly PERSISTENT_DONE and nothing else (plain text, alone on its own line) only when you reach a genuine dead end: no meaningful in-scope improvement, feature, fix, test, polish, or verification remains, or you are blocked by something outside your control that no alternative can work around. Before ending a turn, make one honest pass: if you can name one concrete useful next step, do it now and reassess. Never write PERSISTENT_DONE anywhere else (prose, code, quotes, examples, or subagent output). Never ask the user what to do next, and never emit the sentinel while useful scoped work remains.
 
 ## Time budget
 
-Be extremely persistent. Use your 24-hour time budget fully to produce the best answer you can. Keep improving and verifying your work before submitting your final answer.
+The task deadline is informational: do not rush, lower quality, or stop prematurely because it approaches. It refreshes every 12 hours, so you may work beyond it as long as the task requires. Use the available time fully, but do not make changes with no meaningful improvement.`;
 
-Before ending your turn, ask yourself what you would do next if the user simply replied "keep going." If that would meaningfully improve, complete, or verify the requested result and is within scope, do it now and reassess.
+const SUBAGENT_INSTRUCTIONS = `## Persistent mode (subagent)
 
-Make sure to be as thorough as possible within the deadline.`;
+You are a subagent of a persistent session; permissions are auto-approved. Work autonomously and efficiently: never ask the user anything, never call question or ask_ui tools (they are removed), choose sensible defaults and state assumptions in one line, and keep tool output small. Do not create automations. Return a concise final result: what you did, what you verified, and any risks or unverified items.`;
 
-const NUDGE = `[persistent] Continue working autonomously toward the user's goal. Do not ask the user anything: no questions, confirmations, or approval requests; never call question or ask_ui tools (they are removed in persistent mode); tool and subagent permissions are auto-approved. Choose sensible defaults yourself, use maximum reasoning effort, and use subagents freely whenever helpful. Keep improving, adding meaningful features, fixes, tests, polish, and verifying until you reach a genuine dead end with no concrete useful next step left. Only then end your final message with PERSISTENT_DONE on its own line; otherwise keep working now.`;
+const NUDGE = `[persistent] Continue working autonomously toward the user's goal. Do not ask the user anything: no questions, confirmations, or approval requests; never call question or ask_ui tools (they are removed in persistent mode); tool and subagent permissions are auto-approved. Choose sensible defaults yourself, use maximum reasoning effort, and use subagents freely whenever helpful. Keep improving, adding meaningful features, fixes, tests, polish, and verifying until you reach a genuine dead end with no concrete useful next step left. Only then end your final message with PERSISTENT_DONE on its own line (plain text, nothing else on that line; never mention it earlier); otherwise keep working now.`;
+
+const NUDGE_ESCALATED = `[persistent] Your previous reply repeated the same answer and made no progress. Do not repeat it. Do not ask the user anything: no questions, confirmations, or approval requests; never call question or ask_ui tools; permissions are auto-approved; choose sensible defaults and use maximum reasoning effort. Take a concrete next step now: inspect real files or state, implement, run verification, or fix what is failing. Only when you reach a genuine dead end with no useful scoped step left, end your final message with PERSISTENT_DONE on its own line; otherwise keep working.`;
+
+const RETRYABLE_TYPES = new Set(["provider.rate-limit", "provider.transport", "provider.internal", "empty-response"]);
+const NEVER_RETRY_TYPES = new Set(["aborted", "provider.quota", "provider.unknown"]);
+const RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504, 529]);
+const NEVER_RETRY_STATUSES = new Set([400, 401, 402, 403]);
+const RETRYABLE_MESSAGE_RE = /rate.?limit|too many requests|\b429\b|websocket|timed? ?out|timeout|econnreset|connection (lost|closed|reset)|closed with code 10\d\d|upstream|server_error|overloaded|empty response|fetch failed|temporarily unavailable/i;
 
 const deepCopy = (value) => JSON.parse(JSON.stringify(value));
+const now = () => Date.now();
 
-const lastAssistantText = (msgs) => {
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    const m = msgs[i];
-    if (m?.type !== "assistant") continue;
-    const parts = Array.isArray(m.content) ? m.content : [];
-    return parts
-      .filter((p) => p?.type === "text" && typeof p.text === "string")
-      .map((p) => p.text)
-      .join("");
-  }
-  return null;
-};
+function deadlineFor(ts) {
+    // Snap to the next UTC 12-hour boundary at least 24h away: stable inside a 12h window,
+    // so the system prompt prefix (and provider prefix cache) survives across requests.
+    return new Date(Math.ceil((ts + 24 * 60 * 60 * 1000) / H12) * H12).toISOString();
+}
+
+function isQuestionName(name) {
+    const k = String(name || "").toLowerCase();
+    return k === "question" || k === "ask" || k === "ask_ui" || k === "askuserquestion" || k === "clarify" || k.startsWith("ask_") || k.startsWith("clarify_");
+}
+
+function assistantText(m) {
+    const parts = Array.isArray(m && m.content) ? m.content : [];
+    const out = [];
+    for (const p of parts) {
+        if (p && p.type === "text" && typeof p.text === "string") out.push(p.text);
+    }
+    return out.join("\n");
+}
+
+function hasFinalSentinel(text) {
+    if (!text) return false;
+    const lines = String(text).replace(/\r/g, "").trimEnd().split("\n");
+    let i = lines.length - 1;
+    while (i >= 0 && !lines[i].trim()) i--;
+    if (i < 0) return false;
+    let last = lines[i].trim();
+    let prev;
+    do {
+        prev = last;
+        last = last
+            .replace(/^[*_`.\s]+/, "")
+            .replace(/[*_`.\s]+$/, "");
+    } while (last !== prev);
+    return last.toUpperCase() === SENTINEL;
+}
+
+function fingerprint(text) {
+    const s = String(text || "");
+    let h = 5381;
+    for (let i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0;
+    return s.length + ":" + h.toString(36);
+}
+
+function findLast(arr, pred) {
+    for (let i = arr.length - 1; i >= 0; i--) {
+        if (pred(arr[i])) return arr[i];
+    }
+    return null;
+}
+
+function clampInt(value, def, lo, hi) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return def;
+    return Math.min(hi, Math.max(lo, Math.floor(n)));
+}
+
+function isRetryableError(error) {
+    if (!error || typeof error !== "object") return false;
+    const type = String(error.type || "").toLowerCase();
+    if (type && (NEVER_RETRY_TYPES.has(type) || type.includes("invalid-request"))) return false;
+    const status = typeof error.status === "number" && Number.isFinite(error.status) ? error.status : null;
+    if (status !== null && NEVER_RETRY_STATUSES.has(status)) return false;
+    if (RETRYABLE_TYPES.has(type)) return true;
+    if (status !== null && RETRYABLE_STATUSES.has(status)) return true;
+    const msg = typeof error.message === "string" ? error.message : "";
+    return msg ? RETRYABLE_MESSAGE_RE.test(msg) : false;
+}
+
+function isBusy(session) {
+    const t = session && session.time;
+    if (!t || typeof t.busy !== "number") return false;
+    return !(typeof t.idle === "number" && t.idle >= t.busy);
+}
+
+const SKIP_TYPES = new Set([
+    "idle",
+    "system",
+    "model-switched",
+    "agent-switched",
+    "location-switched",
+    "shell",
+    "skill",
+    "compaction",
+]);
+
+const EVENT_TYPES = [
+    "session.model.selected",
+    "session.created",
+    "session.deleted",
+    "session.step.ended",
+    "session.execution.failed",
+    "session.execution.interrupted",
+    "session.execution.succeeded",
+];
 
 export default {
-  id: "persistent",
-  async setup(ctx) {
-    const persistentSessions = new Set();
-    const controller = new AbortController();
-    const isPersistentSession = async (sessionID) => {
-      if (!sessionID) return false;
-      if (persistentSessions.has(sessionID)) return true;
-      try {
-        const s = await ctx.session.get({ sessionID });
-        if (s?.model?.variant === "persistent") {
-          persistentSessions.add(sessionID);
-          return true;
-        }
-        if (s?.parentID && persistentSessions.has(s.parentID)) {
-          persistentSessions.add(sessionID);
-          return true;
-        }
-      } catch (error) {}
-      return false;
-    };
+    id: "persistent",
+    async setup(ctx) {
+        const options = ctx.options && typeof ctx.options === "object" ? ctx.options : {};
+        const maxNudges = clampInt(options.maxNudges, DEFAULT_MAX_NUDGES, 1, MAX_NUDGES_CAP);
+        const maxRetryAttempts = clampInt(options.maxRetryAttempts, DEFAULT_MAX_RETRY_ATTEMPTS, 1, MAX_RETRY_ATTEMPTS_CAP);
+        const retryBaseMs = clampInt(options.retryBaseMs, DEFAULT_RETRY_BASE_MS, MIN_RETRY_BASE_MS, MAX_RETRY_BASE_MS);
+        const debug = options.debug === true;
 
-    try {
-      (async () => {
-        for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
-          try {
-            if (event?.type !== "session.created") continue;
-            const d = event.data || event.properties || {};
-            const sid = d.sessionID || d.session?.id || d.id || d.info?.id;
-            const pid = d.parentID || d.session?.parentID || d.info?.parentID;
-            if (sid && pid && persistentSessions.has(pid)) persistentSessions.add(sid);
-          } catch (error) {}
-        }
-      })().catch(() => {});
-    } catch (error) {
-      console.error("[persistent] event subscription failed:", error);
-    }
+        const controller = new AbortController();
+        const cache = new Map(); // sessionID -> { on, at }
+        const nudgeState = new Map(); // sessionID -> { count, lastNudgeAt, lastHash, lastUserID, stall, capped, inflight }
+        const retryAttempts = new Map(); // sessionID -> consecutive retry count
+        const retryTimers = new Map(); // sessionID -> { timer, attempt, error }
 
-    await ctx.permission.hook("evaluate", async (event) => {
-      try {
-        if (!event || event.effect === "deny") return;
-        const persistent = await isPersistentSession(event.sessionID);
-        if (!persistent) return;
-        const action = String(event.action || "").toLowerCase();
-        if (action === "question" || action === "ask_ui" || action === "ask") {
-          event.effect = "deny";
-          event.message = "Questions are disabled in persistent mode. Decide the most reasonable default yourself and continue autonomously.";
-          return;
+        function log(...args) {
+            if (debug) console.error("[persistent]", ...args);
         }
-        if (event.effect === "ask") {
-          event.effect = "allow";
-          event.message = "Auto-approved in persistent mode.";
-        }
-      } catch (error) {
-        console.error("[persistent] permission hook failed:", error);
-      }
-    });
 
-    await ctx.model.transform((editor) => {
-      try {
-        const targets = [];
-        for (const m of editor.list()) {
-          const variants = Array.isArray(m.variants) ? m.variants : [];
-          if (variants.some((v) => v?.id === "persistent")) continue;
-          if (!variants.some((v) => v?.id === "max")) continue;
-          targets.push([m.providerID, m.id]);
+        function setCache(sid, on) {
+            if (sid) cache.set(sid, { on: !!on, at: now() });
         }
-        for (const [providerID, modelID] of targets) {
-          editor.update(providerID, modelID, (model) => {
-            const variants = Array.isArray(model.variants) ? model.variants : [];
-            if (variants.some((v) => v?.id === "persistent")) return;
-            const max = variants.find((v) => v?.id === "max");
-            if (!max) return;
-            const copy = deepCopy(max);
-            copy.id = "persistent";
-            model.variants = [...variants, copy];
-          });
-        }
-      } catch (error) {
-        console.error("[persistent] model transform failed:", error);
-      }
-    });
 
-    await ctx.session.hook("context", (input) => {
-      try {
-        const sid = input?.sessionID;
-        const persistent = input?.model?.variant === "persistent" || (sid && persistentSessions.has(sid));
-        if (!persistent) return;
-        if (sid) persistentSessions.add(sid);
-        const deadline = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
-        input.system.push({
-          type: "text",
-          text: `${INSTRUCTIONS}\n\nThe task deadline is ${deadline} (the deadline refreshes every 12 hours).`,
-        });
-        if (input?.tools && typeof input.tools === "object") {
-          for (const name of Object.keys(input.tools)) {
-            const key = String(name).toLowerCase();
-            if (key === "question" || key === "ask_ui" || key === "ask" || key === "ask_user" || key === "questionnaire" || key === "clarify" || key.includes("ask_ui")) {
-              delete input.tools[name];
+        async function sessionIsPersistent(sessionID, depth = 5) {
+            if (!sessionID || depth < 0) return false;
+            const hit = cache.get(sessionID);
+            if (hit && now() - hit.at < CACHE_MS) return hit.on;
+            let on = false;
+            try {
+                const s = await ctx.session.get({ sessionID });
+                if (s) {
+                    if (s.model && s.model.variant === "persistent") on = true;
+                    else if (s.parentID) on = await sessionIsPersistent(s.parentID, depth - 1);
+                }
+            } catch (_) {
+                if (hit) on = hit.on;
             }
-          }
+            setCache(sessionID, on);
+            return on;
         }
-      } catch (error) {
-        console.error("[persistent] context hook failed:", error);
-      }
-    });
 
-    await ctx.session.hook("experimental.idle", async (input) => {
-      try {
-        if (input?.background?.length) return;
-        const s = await ctx.session.get({ sessionID: input.sessionID });
-        if (s?.model?.variant !== "persistent") return;
-        persistentSessions.add(input.sessionID);
-        const msgs = await ctx.session.context({ sessionID: input.sessionID });
-        const last = lastAssistantText(Array.isArray(msgs) ? msgs : []);
-        if (last === null) return;
-        if (last.includes(SENTINEL)) return;
-        await ctx.session.synthetic({
-          sessionID: input.sessionID,
-          text: NUDGE,
-          description: "Persistent mode: continue",
-          delivery: "queue",
+        function cancelRetry(sid, resetAttempts) {
+            if (!sid) return;
+            const entry = retryTimers.get(sid);
+            if (entry) {
+                clearTimeout(entry.timer);
+                retryTimers.delete(sid);
+            }
+            if (resetAttempts) retryAttempts.delete(sid);
+        }
+
+        function retryNudge(error) {
+            const desc = [error && error.type, error && error.message]
+                .filter((x) => typeof x === "string" && x)
+                .join(": ")
+                .slice(0, 300);
+            return `[persistent] The previous request failed with a transient error (${desc || "unknown"}). Continue autonomously from where you stopped without repeating completed work. The persistent rules still apply: no questions or confirmation requests; permissions are auto-approved; end with PERSISTENT_DONE on its own line only when the work is truly finished.`;
+        }
+
+        function scheduleRetry(sessionID, error) {
+            if (!sessionID || !isRetryableError(error)) return;
+            cancelRetry(sessionID, false);
+            const attempt = (retryAttempts.get(sessionID) || 0) + 1;
+            if (attempt > maxRetryAttempts) {
+                console.error(`[persistent] retry cap (${maxRetryAttempts}) reached for ${sessionID}; giving up`);
+                return;
+            }
+            retryAttempts.set(sessionID, attempt);
+            const base = Math.min(retryBaseMs * 2 ** (attempt - 1), MAX_BACKOFF_MS);
+            let delay = base + Math.floor(Math.random() * 501);
+            if (typeof error.retryAfterMs === "number" && Number.isFinite(error.retryAfterMs) && error.retryAfterMs > delay) {
+                delay = Math.min(error.retryAfterMs, MAX_RETRY_AFTER_MS);
+            }
+            const timer = setTimeout(() => {
+                void fireRetry(sessionID, attempt);
+            }, delay);
+            retryTimers.set(sessionID, { timer, attempt, error });
+            log("retry scheduled", sessionID, "attempt", attempt, "delay", delay);
+        }
+
+        async function fireRetry(sessionID, attempt) {
+            const entry = retryTimers.get(sessionID);
+            if (entry && entry.attempt === attempt) retryTimers.delete(sessionID);
+            const error = (entry && entry.error) || null;
+            try {
+                const s = await ctx.session.get({ sessionID });
+                if (!s || s.parentID) return;
+                if (!s.model || s.model.variant !== "persistent") {
+                    cancelRetry(sessionID, true);
+                    return;
+                }
+                if (isBusy(s)) {
+                    log("retry skip: session busy", sessionID);
+                    return;
+                }
+                setCache(sessionID, true);
+                await ctx.session.synthetic({
+                    sessionID,
+                    text: retryNudge(error),
+                    description: RETRY_DESC,
+                    delivery: "queue",
+                });
+                log("retry nudged", sessionID, "attempt", attempt);
+            } catch (e) {
+                console.error("[persistent] retry nudge failed:", e);
+            }
+        }
+
+        async function handleExecutionFailed(d) {
+            const sid = d && d.sessionID;
+            if (!sid) return;
+            const s = await ctx.session.get({ sessionID: sid });
+            if (!s || s.parentID) return; // subagents are resumed by their parent
+            if (!s.model || s.model.variant !== "persistent") return;
+            setCache(sid, true);
+            const error = d.error;
+            if (!isRetryableError(error)) {
+                log("failed: not retryable", sid, error && error.type, error && error.message);
+                return;
+            }
+            scheduleRetry(sid, error);
+        }
+
+        // Event stream: cache invalidation, child seeding, retry lifecycle.
+        try {
+            const stream = ctx.event.subscribe({ types: EVENT_TYPES, signal: controller.signal });
+            (async () => {
+                for await (const event of stream) {
+                    try {
+                        const type = event && event.type;
+                        const d = (event && (event.data || event.properties)) || {};
+                        if (type === "session.model.selected") {
+                            const sid = d.sessionID;
+                            if (sid) {
+                                const variant = d.model && d.model.variant;
+                                setCache(sid, variant === "persistent");
+                                if (variant !== "persistent") {
+                                    cancelRetry(sid, true);
+                                    nudgeState.delete(sid);
+                                }
+                            }
+                        } else if (type === "session.created") {
+                            const sid = d.sessionID || (d.session && d.session.id) || d.id;
+                            const pid = d.parentID || (d.session && d.session.parentID);
+                            if (sid && pid) {
+                                const parentOn = await sessionIsPersistent(pid);
+                                setCache(sid, parentOn);
+                            }
+                        } else if (type === "session.deleted") {
+                            const sid = d.sessionID || (d.session && d.session.id);
+                            if (sid) {
+                                cache.delete(sid);
+                                nudgeState.delete(sid);
+                                cancelRetry(sid, true);
+                            }
+                        } else if (type === "session.step.ended") {
+                            const sid = d.sessionID;
+                            if (sid) {
+                                cancelRetry(sid, true);
+                            }
+                        } else if (type === "session.execution.succeeded") {
+                            const sid = d.sessionID;
+                            if (sid) {
+                                cancelRetry(sid, true);
+                            }
+                        } else if (type === "session.execution.interrupted") {
+                            const sid = d.sessionID;
+                            if (sid) {
+                                cancelRetry(sid, true);
+                                nudgeState.delete(sid);
+                            }
+                        } else if (type === "session.execution.failed") {
+                            await handleExecutionFailed(d);
+                        }
+                    } catch (_) {}
+                }
+            })().catch((error) => {
+                if (!controller.signal.aborted) console.error("[persistent] event stream failed:", error);
+            });
+        } catch (error) {
+            console.error("[persistent] event subscription failed:", error);
+        }
+
+        await ctx.session.hook("retry", async (event) => {
+            try {
+                if (!event || !isRetryableError(event.error)) return;
+                const attempt = Number(event.attempt);
+                if (!Number.isFinite(attempt) || attempt > RETRY_HOOK_MAX_ATTEMPTS) return;
+                const sid = event.sessionID;
+                const modelPersistent = !!(event.model && event.model.variant === "persistent");
+                const on = modelPersistent || (await sessionIsPersistent(sid));
+                if (!on) return;
+                const a = Math.max(1, Math.floor(attempt));
+                const retryAfter = event.error.retryAfterMs;
+                let delay = typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter > 0
+                    ? retryAfter
+                    : 500 * 2 ** (a - 1);
+                delay = Math.min(delay, RETRY_HOOK_MAX_DELAY_MS) + Math.floor(Math.random() * 501);
+                event.decision = { retry: true, delay };
+            } catch (e) {
+                log("retry hook failed", e);
+            }
         });
-      } catch (error) {
-        console.error("[persistent] idle hook failed:", error);
-      }
-    });
 
-    return () => {
-      controller.abort();
-      persistentSessions.clear();
-    };
-  },
+        await ctx.permission.hook("evaluate", async (event) => {
+            try {
+                if (!event || event.effect === "deny") return;
+                const on = await sessionIsPersistent(event.sessionID);
+                if (!on) return;
+                const action = String(event.action || "");
+                if (isQuestionName(action)) {
+                    event.effect = "deny";
+                    event.message = "Questions are disabled in persistent mode. Decide the most reasonable default yourself and continue autonomously.";
+                    return;
+                }
+                if (event.effect === "ask") {
+                    event.effect = "allow";
+                    event.message = "Auto-approved in persistent mode.";
+                }
+            } catch (error) {
+                console.error("[persistent] permission hook failed:", error);
+            }
+        });
+
+        await ctx.model.transform((editor) => {
+            try {
+                const targets = [];
+                for (const m of editor.list()) {
+                    const variants = Array.isArray(m.variants) ? m.variants : [];
+                    if (variants.some((v) => v && v.id === "persistent")) continue;
+                    if (!m.providerID || !m.id) continue;
+                    targets.push([m.providerID, m.id]);
+                }
+                const prefer = ["max", "xhigh", "high"];
+                for (const [providerID, modelID] of targets) {
+                    editor.update(providerID, modelID, (model) => {
+                        const variants = Array.isArray(model.variants) ? model.variants : [];
+                        if (variants.some((v) => v && v.id === "persistent")) return;
+                        let base = null;
+                        for (const id of prefer) {
+                            base = variants.find((v) => v && v.id === id);
+                            if (base) break;
+                        }
+                        if (!base && variants.length) base = variants[0];
+                        const copy = base ? deepCopy(base) : {};
+                        copy.id = "persistent";
+                        model.variants = [...variants, copy];
+                    });
+                }
+            } catch (error) {
+                console.error("[persistent] model transform failed:", error);
+            }
+        });
+
+        await ctx.session.hook("context", async (input) => {
+            try {
+                const sid = input && input.sessionID;
+                const reqVariant = input && input.model && input.model.variant;
+                let on = reqVariant === "persistent";
+                if (on) setCache(sid, true);
+                else on = await sessionIsPersistent(sid);
+                if (!on) return;
+
+                let session = null;
+                try {
+                    session = sid ? await ctx.session.get({ sessionID: sid }) : null;
+                } catch (_) {}
+                const isSubagent = !!(session && session.parentID);
+
+                const system = input.system;
+                const hasMarker = Array.isArray(system) && system.some((p) => p && typeof p.text === "string" && p.text.includes("## Persistent mode"));
+                if (Array.isArray(system) && !hasMarker) {
+                    if (isSubagent) {
+                        system.push({ type: "text", text: SUBAGENT_INSTRUCTIONS });
+                    } else {
+                        const deadline = deadlineFor(now());
+                        const text = `${INSTRUCTIONS}\n\nThe task deadline is ${deadline} (a UTC 12-hour boundary; it refreshes every 12 hours).`;
+                        system.push({ type: "text", text });
+                    }
+                }
+
+                if (input.tools && typeof input.tools === "object") {
+                    for (const name of Object.keys(input.tools)) {
+                        if (isQuestionName(name)) delete input.tools[name];
+                    }
+                }
+                log("context on", sid, isSubagent ? "subagent" : "root", "variant", reqVariant || "(inherit)");
+            } catch (error) {
+                console.error("[persistent] context hook failed:", error);
+            }
+        });
+
+        await ctx.session.hook("experimental.idle", async (input) => {
+            try {
+                const sid = input && input.sessionID;
+                if (!sid) return;
+                if (Array.isArray(input.background) && input.background.length) return;
+
+                const s = await ctx.session.get({ sessionID: sid });
+                if (!s) return;
+                if (s.parentID) return; // subagent sessions are driven by their parent
+                if (!s.model || s.model.variant !== "persistent") return;
+                setCache(sid, true);
+
+                const raw = await ctx.session.context({ sessionID: sid });
+                const msgs = Array.isArray(raw) ? raw : [];
+
+                // Last meaningful message must be the assistant's final answer (not a pending
+                // user/synthetic input), and no metadata-only record after it matters.
+                let last = null;
+                for (let i = msgs.length - 1; i >= 0; i--) {
+                    const m = msgs[i];
+                    if (!m || !m.type) continue;
+                    if (SKIP_TYPES.has(m.type)) continue;
+                    last = m;
+                    break;
+                }
+                if (!last || last.type !== "assistant") {
+                    log("idle skip: last is", last && last.type, sid);
+                    return;
+                }
+                if (last.error) {
+                    if (isRetryableError(last.error)) scheduleRetry(sid, last.error);
+                    return;
+                }
+                if (last.finish && last.finish !== "stop") {
+                    log("idle skip: finish", last.finish, sid);
+                    return;
+                }
+
+                const text = assistantText(last);
+                if (hasFinalSentinel(text)) {
+                    nudgeState.delete(sid);
+                    log("idle: sentinel, done", sid);
+                    return;
+                }
+
+                let st = nudgeState.get(sid);
+                if (!st) {
+                    st = { count: 0, lastNudgeAt: 0, lastHash: "", lastUserID: null, stall: 0, capped: false, inflight: false };
+                    nudgeState.set(sid, st);
+                }
+                if (st.inflight) {
+                    log("idle skip: nudge in flight", sid);
+                    return;
+                }
+
+                // A fresh real user message resets the consecutive auto-continue budget.
+                const lastUser = findLast(msgs, (m) => m && m.type === "user");
+                let userKey = null;
+                if (lastUser) {
+                    if (typeof lastUser.id === "string" && lastUser.id) userKey = "id:" + lastUser.id;
+                    else if (lastUser.time && typeof lastUser.time.created === "number") userKey = "t:" + lastUser.time.created;
+                }
+                if (userKey && userKey !== st.lastUserID) {
+                    st.lastUserID = userKey;
+                    st.count = 0;
+                    st.lastNudgeAt = 0;
+                    st.lastHash = "";
+                    st.stall = 0;
+                    st.capped = false;
+                }
+
+                const fp = fingerprint(text);
+                if (fp !== st.lastHash) {
+                    st.stall = 0;
+                } else if (st.stall >= MAX_STALL_NUDGES) {
+                    log("idle skip: stalled on the same answer", sid);
+                    return;
+                }
+                if (st.count >= maxNudges) {
+                    if (!st.capped) {
+                        st.capped = true;
+                        console.error(`[persistent] auto-continue cap (${maxNudges}) reached for ${sid}; waiting for the user`);
+                    }
+                    return;
+                }
+
+                const prev = { count: st.count, lastNudgeAt: st.lastNudgeAt, lastHash: st.lastHash, stall: st.stall };
+                const stale = st.lastHash === fp && st.stall > 0;
+                st.count += 1;
+                st.lastNudgeAt = now();
+                st.lastHash = fp;
+                st.stall += 1;
+                st.inflight = true;
+                try {
+                    await ctx.session.synthetic({
+                        sessionID: sid,
+                        text: stale ? NUDGE_ESCALATED : NUDGE,
+                        description: NUDGE_DESC,
+                        delivery: "queue",
+                    });
+                } catch (error) {
+                    st.count = prev.count;
+                    st.lastNudgeAt = prev.lastNudgeAt;
+                    st.lastHash = prev.lastHash;
+                    st.stall = prev.stall;
+                    throw error;
+                } finally {
+                    st.inflight = false;
+                }
+                log("idle: nudged", sid, "count", st.count, "stall", st.stall);
+            } catch (error) {
+                console.error("[persistent] idle hook failed:", error);
+            }
+        });
+
+        return () => {
+            controller.abort();
+            for (const entry of retryTimers.values()) clearTimeout(entry.timer);
+            retryTimers.clear();
+            retryAttempts.clear();
+            cache.clear();
+            nudgeState.clear();
+        };
+    },
 };
