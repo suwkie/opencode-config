@@ -152,7 +152,7 @@ function workspaceFingerprint(dir) {
     try {
         const git = (args) =>
             execFileSync("git", ["-C", dir, ...args], {
-                timeout: 3000,
+                timeout: 1500,
                 encoding: "utf8",
                 stdio: ["ignore", "pipe", "ignore"],
             });
@@ -389,6 +389,10 @@ export default {
                 log("subagent scope guard skipped: implementer", sid, "steps", entry.steps, "agent", s.agent);
                 return;
             }
+            if (!(await sessionIsPersistent(sid))) {
+                log("subagent scope guard skipped: non-persistent", sid);
+                return;
+            }
             try {
                 await ctx.session.synthetic({
                     sessionID: sid,
@@ -414,10 +418,23 @@ export default {
                             const sid = d.sessionID;
                             if (sid) {
                                 const variant = d.model && d.model.variant;
-                                setCache(sid, variant === "persistent");
-                                if (variant !== "persistent") {
-                                    cancelRetry(sid, true);
-                                    nudgeState.delete(sid);
+                                if (variant === "persistent") {
+                                    setCache(sid, true);
+                                } else {
+                                    // A child session inherits persistence from its parent, so a
+                                    // model change there must not mark it non-persistent.
+                                    let isChild = false;
+                                    try {
+                                        const s = await ctx.session.get({ sessionID: sid });
+                                        isChild = !!(s && s.parentID);
+                                    } catch (_) {}
+                                    if (isChild) {
+                                        cache.delete(sid);
+                                    } else {
+                                        setCache(sid, false);
+                                        cancelRetry(sid, true);
+                                        nudgeState.delete(sid);
+                                    }
                                 }
                             }
                         } else if (type === "session.created") {
