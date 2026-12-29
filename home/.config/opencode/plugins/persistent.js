@@ -8,6 +8,7 @@
 // 4. permission "evaluate": auto-approve asks and deny question tools in persistent sessions.
 // 5. Events + session "retry" hook: retry transient provider failures (rate limits, websocket/transport
 //    errors) with backoff so persistent runs never stop on them.
+// 6. Event stream: soft step guard for subagent sessions (one scope reminder after subagentStepWarn steps).
 const SENTINEL = "PERSISTENT_DONE";
 const NUDGE_DESC = "Persistent mode: continue";
 const RETRY_DESC = "Persistent mode: retry after transient error";
@@ -26,6 +27,9 @@ const RETRY_HOOK_MAX_ATTEMPTS = 8;
 const RETRY_HOOK_MAX_DELAY_MS = 30000;
 const MAX_STALL_NUDGES = 2;
 const CACHE_MS = 1000;
+const DEFAULT_SUBAGENT_STEP_WARN = 45;
+const SUBAGENT_GUARD_DESC = "Subagent scope guard";
+const SUBAGENT_GUARD_TEXT = "[persistent] Scope guard: you have used many steps. Wrap up now: stop exploring, return your findings and blockers (what you did, what you found, what is still unknown), and give a concise final result.";
 
 const INSTRUCTIONS = `## Persistent mode
 
@@ -63,7 +67,8 @@ The task deadline is informational: do not rush, lower quality, or stop prematur
 
 const SUBAGENT_INSTRUCTIONS = `## Persistent mode (subagent)
 
-You are a subagent of a persistent session; permissions are auto-approved. Work autonomously and efficiently: never ask the user anything, never call question or ask_ui tools (they are removed), choose sensible defaults and state assumptions in one line, and keep tool output small. Do not create automations. Return a concise final result: what you did, what you verified, and any risks or unverified items.`;
+You are a subagent of a persistent session; permissions are auto-approved. Work autonomously and efficiently: never ask the user anything, never call question or ask_ui tools (they are removed), choose sensible defaults and state assumptions in one line, and keep tool output small. Do not create automations.
+Stay in scope: work only within the files and directories named or clearly implied by the task; do not inspect binaries (/usr/bin, AppImage), node_modules, or .d.ts type files unless the task explicitly requires it. Prefer targeted reads (offset/limit, grep) over dumping whole files or large outputs. If blocked, or the task is still unclear after roughly 25 tool calls, stop exploring and return what you did, what you found, and what is still unknown. Report findings and blockers concisely; no exploration detours. Return a concise final result: what you did, what you verified, and any risks or unverified items.`;
 
 const NUDGE = `[persistent] Continue working autonomously toward the user's goal. Do not ask the user anything: no questions, confirmations, or approval requests; never call question or ask_ui tools (they are removed in persistent mode); tool and subagent permissions are auto-approved. Choose sensible defaults yourself, use maximum reasoning effort, and use subagents freely whenever helpful. Keep improving, adding meaningful features, fixes, tests, polish, and verifying until you reach a genuine dead end with no concrete useful next step left. Only then end your final message with PERSISTENT_DONE on its own line (plain text, nothing else on that line; never mention it earlier); otherwise keep working now.`;
 
@@ -182,6 +187,7 @@ export default {
         const maxNudges = clampInt(options.maxNudges, DEFAULT_MAX_NUDGES, 1, MAX_NUDGES_CAP);
         const maxRetryAttempts = clampInt(options.maxRetryAttempts, DEFAULT_MAX_RETRY_ATTEMPTS, 1, MAX_RETRY_ATTEMPTS_CAP);
         const retryBaseMs = clampInt(options.retryBaseMs, DEFAULT_RETRY_BASE_MS, MIN_RETRY_BASE_MS, MAX_RETRY_BASE_MS);
+        const subagentStepWarn = clampInt(options.subagentStepWarn, DEFAULT_SUBAGENT_STEP_WARN, 0, 10000);
         const debug = options.debug === true;
 
         const controller = new AbortController();
@@ -192,6 +198,8 @@ export default {
         const retryAttempts = new Map(); // sessionID -> consecutive retry count
         const retryTimers = new Map(); // sessionID -> { timer, attempt, error }
         const retryGeneration = new Map(); // sessionID -> bumped on cancel so an in-flight fireRetry bails out
+        const childSessions = new Map(); // sessionID -> { steps, warned } for subagent sessions
+        const nonChildSessions = new Set(); // sessionID known not to have a parentID
 
         function log(...args) {
             if (debug) console.error("[persistent]", ...args);
@@ -312,6 +320,51 @@ export default {
             scheduleRetry(sid, error);
         }
 
+        async function childEntryFor(sid) {
+            let entry = childSessions.get(sid);
+            if (entry) return entry;
+            if (nonChildSessions.has(sid)) return null;
+            try {
+                const s = await ctx.session.get({ sessionID: sid });
+                if (s && s.parentID) {
+                    entry = { steps: 0, warned: false };
+                    childSessions.set(sid, entry);
+                    return entry;
+                }
+            } catch (_) {}
+            nonChildSessions.add(sid);
+            return null;
+        }
+
+        async function handleSubagentStep(sid) {
+            if (!subagentStepWarn) return;
+            const entry = await childEntryFor(sid);
+            if (!entry) return;
+            entry.steps += 1;
+            if (entry.warned || entry.steps < subagentStepWarn) return;
+            entry.warned = true;
+            if (disposed) return;
+            let s = null;
+            try {
+                s = await ctx.session.get({ sessionID: sid });
+            } catch (_) {}
+            if (s && s.agent === "implementer") {
+                log("subagent scope guard skipped: implementer", sid, "steps", entry.steps, "agent", s.agent);
+                return;
+            }
+            try {
+                await ctx.session.synthetic({
+                    sessionID: sid,
+                    text: SUBAGENT_GUARD_TEXT,
+                    description: SUBAGENT_GUARD_DESC,
+                    delivery: "queue",
+                });
+                log("subagent scope guard sent", sid, "steps", entry.steps, "text", SUBAGENT_GUARD_DESC, "agent", s && s.agent);
+            } catch (error) {
+                console.error("[persistent] subagent scope guard failed:", error);
+            }
+        }
+
         // Event stream: cache invalidation, child seeding, retry lifecycle.
         try {
             const stream = ctx.event.subscribe({ types: EVENT_TYPES, signal: controller.signal });
@@ -334,6 +387,8 @@ export default {
                             const sid = d.sessionID || (d.session && d.session.id) || d.id;
                             const pid = d.parentID || (d.session && d.session.parentID);
                             if (sid && pid) {
+                                if (!childSessions.has(sid)) childSessions.set(sid, { steps: 0, warned: false });
+                                nonChildSessions.delete(sid);
                                 const parentOn = await sessionIsPersistent(pid);
                                 setCache(sid, parentOn);
                             }
@@ -344,11 +399,14 @@ export default {
                                 nudgeState.delete(sid);
                                 cancelRetry(sid, true);
                                 retryGeneration.delete(sid);
+                                childSessions.delete(sid);
+                                nonChildSessions.delete(sid);
                             }
                         } else if (type === "session.step.ended") {
                             const sid = d.sessionID;
                             if (sid) {
                                 cancelRetry(sid, true);
+                                await handleSubagentStep(sid);
                             }
                         } else if (type === "session.execution.succeeded") {
                             const sid = d.sessionID;
@@ -606,6 +664,8 @@ export default {
             retryGeneration.clear();
             cache.clear();
             nudgeState.clear();
+            childSessions.clear();
+            nonChildSessions.clear();
             for (const registration of registrations) {
                 try {
                     if (registration && typeof registration.dispose === "function") await registration.dispose();
