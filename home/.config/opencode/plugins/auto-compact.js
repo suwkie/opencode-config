@@ -89,6 +89,7 @@ export default {
                         } else if (type === "session.compaction.started") {
                             const st = stats(d.sessionID);
                             st.inFlight = true;
+                            st.lastAttemptAt = Date.now();
                         } else if (type === "session.compaction.ended") {
                             const st = stats(d.sessionID);
                             st.inFlight = false;
@@ -150,7 +151,9 @@ export default {
             const request = event && event.request;
             if (!request || typeof request.clone !== "function") return;
             let bytes = Buffer.from(await request.clone().arrayBuffer());
-            const gzipped = (request.headers.get("content-encoding") || "").includes("gzip");
+            const encoding = (request.headers.get("content-encoding") || "").toLowerCase();
+            if (encoding && !encoding.includes("gzip")) return; // unknown encoding: leave the request untouched
+            const gzipped = encoding.includes("gzip");
             if (gzipped) bytes = gunzipSync(bytes);
             const body = JSON.parse(bytes.toString("utf8"));
             const slot = lastUserTextSlot(body.input || body.messages || body.contents);
@@ -166,7 +169,12 @@ export default {
                 headers.set("content-encoding", "gzip");
             }
             headers.set("content-length", String(out.length));
-            event.request = new Request(request.url, { method: request.method, headers, body: out });
+            event.request = new Request(request.url, {
+                method: request.method,
+                headers,
+                body: out,
+                signal: request.signal || undefined,
+            });
         }
 
         const registrations = [];

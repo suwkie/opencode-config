@@ -21,6 +21,7 @@ const MIN_RETRY_BASE_MS = 50;
 const MAX_RETRY_BASE_MS = 600000;
 const MAX_BACKOFF_MS = 120000;
 const MAX_RETRY_AFTER_MS = 600000;
+const BUSY_RETRY_DELAY_MS = 5000;
 const RETRY_HOOK_MAX_ATTEMPTS = 8;
 const RETRY_HOOK_MAX_DELAY_MS = 30000;
 const MAX_STALL_NUDGES = 2;
@@ -140,6 +141,7 @@ function isRetryableError(error) {
     if (type && (NEVER_RETRY_TYPES.has(type) || type.includes("invalid-request"))) return false;
     const status = typeof error.status === "number" && Number.isFinite(error.status) ? error.status : null;
     if (status !== null && NEVER_RETRY_STATUSES.has(status)) return false;
+    if (status !== null && status >= 400 && status < 500 && status !== 408 && status !== 429) return false;
     if (RETRYABLE_TYPES.has(type)) return true;
     if (status !== null && RETRYABLE_STATUSES.has(status)) return true;
     const msg = typeof error.message === "string" ? error.message : "";
@@ -183,10 +185,13 @@ export default {
         const debug = options.debug === true;
 
         const controller = new AbortController();
+        let disposed = false;
+        const registrations = [];
         const cache = new Map(); // sessionID -> { on, at }
         const nudgeState = new Map(); // sessionID -> { count, lastNudgeAt, lastHash, lastUserID, stall, capped, inflight }
         const retryAttempts = new Map(); // sessionID -> consecutive retry count
         const retryTimers = new Map(); // sessionID -> { timer, attempt, error }
+        const retryGeneration = new Map(); // sessionID -> bumped on cancel so an in-flight fireRetry bails out
 
         function log(...args) {
             if (debug) console.error("[persistent]", ...args);
@@ -216,6 +221,7 @@ export default {
 
         function cancelRetry(sid, resetAttempts) {
             if (!sid) return;
+            retryGeneration.set(sid, (retryGeneration.get(sid) || 0) + 1);
             const entry = retryTimers.get(sid);
             if (entry) {
                 clearTimeout(entry.timer);
@@ -233,8 +239,8 @@ export default {
         }
 
         function scheduleRetry(sessionID, error) {
-            if (!sessionID || !isRetryableError(error)) return;
-            cancelRetry(sessionID, false);
+            if (disposed || !sessionID || !isRetryableError(error)) return;
+            if (retryTimers.has(sessionID)) return; // one pending retry per session; a duplicate failure must not burn an attempt
             const attempt = (retryAttempts.get(sessionID) || 0) + 1;
             if (attempt > maxRetryAttempts) {
                 console.error(`[persistent] retry cap (${maxRetryAttempts}) reached for ${sessionID}; giving up`);
@@ -246,19 +252,25 @@ export default {
             if (typeof error.retryAfterMs === "number" && Number.isFinite(error.retryAfterMs) && error.retryAfterMs > delay) {
                 delay = Math.min(error.retryAfterMs, MAX_RETRY_AFTER_MS);
             }
+            const gen = retryGeneration.get(sessionID) || 0;
             const timer = setTimeout(() => {
-                void fireRetry(sessionID, attempt);
+                void fireRetry(sessionID, attempt, gen);
             }, delay);
             retryTimers.set(sessionID, { timer, attempt, error });
             log("retry scheduled", sessionID, "attempt", attempt, "delay", delay);
         }
 
-        async function fireRetry(sessionID, attempt) {
+        async function fireRetry(sessionID, attempt, gen) {
             const entry = retryTimers.get(sessionID);
-            if (entry && entry.attempt === attempt) retryTimers.delete(sessionID);
-            const error = (entry && entry.error) || null;
+            if (!entry || entry.attempt !== attempt) return;
+            retryTimers.delete(sessionID);
+            const error = entry.error || null;
             try {
                 const s = await ctx.session.get({ sessionID });
+                if (disposed) return;
+                // Cancelled (success/step/interrupt/new selection) or superseded while fetching.
+                if ((retryGeneration.get(sessionID) || 0) !== gen) return;
+                if (retryTimers.has(sessionID)) return;
                 if (!s || s.parentID) return;
                 if (!s.model || s.model.variant !== "persistent") {
                     cancelRetry(sessionID, true);
@@ -266,6 +278,10 @@ export default {
                 }
                 if (isBusy(s)) {
                     log("retry skip: session busy", sessionID);
+                    const timer = setTimeout(() => {
+                        void fireRetry(sessionID, attempt, gen);
+                    }, BUSY_RETRY_DELAY_MS);
+                    retryTimers.set(sessionID, { timer, attempt, error });
                     return;
                 }
                 setCache(sessionID, true);
@@ -327,6 +343,7 @@ export default {
                                 cache.delete(sid);
                                 nudgeState.delete(sid);
                                 cancelRetry(sid, true);
+                                retryGeneration.delete(sid);
                             }
                         } else if (type === "session.step.ended") {
                             const sid = d.sessionID;
@@ -356,7 +373,7 @@ export default {
             console.error("[persistent] event subscription failed:", error);
         }
 
-        await ctx.session.hook("retry", async (event) => {
+        registrations.push(await ctx.session.hook("retry", async (event) => {
             try {
                 if (!event || !isRetryableError(event.error)) return;
                 const attempt = Number(event.attempt);
@@ -375,9 +392,9 @@ export default {
             } catch (e) {
                 log("retry hook failed", e);
             }
-        });
+        }));
 
-        await ctx.permission.hook("evaluate", async (event) => {
+        registrations.push(await ctx.permission.hook("evaluate", async (event) => {
             try {
                 if (!event || event.effect === "deny") return;
                 const on = await sessionIsPersistent(event.sessionID);
@@ -395,9 +412,9 @@ export default {
             } catch (error) {
                 console.error("[persistent] permission hook failed:", error);
             }
-        });
+        }));
 
-        await ctx.model.transform((editor) => {
+        registrations.push(await ctx.model.transform((editor) => {
             try {
                 const targets = [];
                 for (const m of editor.list()) {
@@ -425,9 +442,9 @@ export default {
             } catch (error) {
                 console.error("[persistent] model transform failed:", error);
             }
-        });
+        }));
 
-        await ctx.session.hook("context", async (input) => {
+        registrations.push(await ctx.session.hook("context", async (input) => {
             try {
                 const sid = input && input.sessionID;
                 const reqVariant = input && input.model && input.model.variant;
@@ -463,9 +480,9 @@ export default {
             } catch (error) {
                 console.error("[persistent] context hook failed:", error);
             }
-        });
+        }));
 
-        await ctx.session.hook("experimental.idle", async (input) => {
+        registrations.push(await ctx.session.hook("experimental.idle", async (input) => {
             try {
                 const sid = input && input.sessionID;
                 if (!sid) return;
@@ -578,15 +595,22 @@ export default {
             } catch (error) {
                 console.error("[persistent] idle hook failed:", error);
             }
-        });
+        }));
 
-        return () => {
+        return async () => {
+            disposed = true;
             controller.abort();
             for (const entry of retryTimers.values()) clearTimeout(entry.timer);
             retryTimers.clear();
             retryAttempts.clear();
+            retryGeneration.clear();
             cache.clear();
             nudgeState.clear();
+            for (const registration of registrations) {
+                try {
+                    if (registration && typeof registration.dispose === "function") await registration.dispose();
+                } catch (_) {}
+            }
         };
     },
 };
