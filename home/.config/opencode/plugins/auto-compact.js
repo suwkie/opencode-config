@@ -4,6 +4,8 @@
 // carry (input + output + reasoning + cache read + cache write) and requests a compaction
 // once it reaches THRESHOLD (default 350k). A session-level in-flight/interval guard keeps
 // it from stacking compaction requests or looping on a failed/ineffective compaction.
+import { gunzipSync, gzipSync } from "node:zlib";
+
 const DEFAULT_THRESHOLD = 350000;
 const MIN_INTERVAL_MS = 20000;
 const COMPACTION_MARKER = "<!-- compaction-boost -->";
@@ -108,32 +110,95 @@ export default {
             console.error("[auto-compact] subscribe failed:", error);
         }
 
-        let compactionRegistration;
-        try {
-            if (ctx.session && typeof ctx.session.hook === "function") {
-                compactionRegistration = ctx.session.hook("compaction", (event) => {
-                    try {
-                        if (!event || typeof event !== "object") return;
-                        if (Array.isArray(event.system)) {
-                            const present = event.system.some(
-                                (part) => part && typeof part.text === "string" && part.text.includes(COMPACTION_MARKER)
-                            );
-                            if (!present) event.system.push({ type: "text", text: COMPACTION_BOOST });
-                        }
-                        if (event.options && typeof event.options === "object") {
-                            if (typeof event.options.maxTokens !== "number" || event.options.maxTokens < COMPACTION_MIN_TOKENS) {
-                                event.options.maxTokens = COMPACTION_MIN_TOKENS;
+        // The compaction prompt lives in the last user message of the compaction request; a
+        // system-part addition is ignored there (verified 2026-12-29). So the boost text is
+        // appended to that message in the http.request hook instead.
+        function lastUserTextSlot(list) {
+            if (!Array.isArray(list)) return null;
+            for (let i = list.length - 1; i >= 0; i--) {
+                const item = list[i];
+                if (!item || typeof item !== "object" || item.role !== "user") continue;
+                for (const key of ["content", "parts"]) {
+                    const value = item[key];
+                    if (typeof value === "string") {
+                        return {
+                            get: () => value,
+                            set: (text) => {
+                                item[key] = text;
+                            },
+                        };
+                    }
+                    if (Array.isArray(value)) {
+                        for (let k = value.length - 1; k >= 0; k--) {
+                            const part = value[k];
+                            if (part && typeof part.text === "string") {
+                                return {
+                                    get: () => part.text,
+                                    set: (text) => {
+                                        part.text = text;
+                                    },
+                                };
                             }
                         }
-                    } catch (error) {
-                        console.error("[auto-compact] compaction hook failed:", error);
                     }
-                });
-                if (compactionRegistration && typeof compactionRegistration.catch === "function") {
-                    compactionRegistration.catch((error) =>
-                        console.error("[auto-compact] compaction hook registration failed:", error)
-                    );
                 }
+            }
+            return null;
+        }
+
+        async function boostCompactionRequest(event) {
+            const request = event && event.request;
+            if (!request || typeof request.clone !== "function") return;
+            let bytes = Buffer.from(await request.clone().arrayBuffer());
+            const gzipped = (request.headers.get("content-encoding") || "").includes("gzip");
+            if (gzipped) bytes = gunzipSync(bytes);
+            const body = JSON.parse(bytes.toString("utf8"));
+            const slot = lastUserTextSlot(body.input || body.messages || body.contents);
+            if (!slot) return;
+            const text = slot.get();
+            if (text.includes(COMPACTION_MARKER)) return;
+            slot.set(text + "\n\n" + COMPACTION_BOOST);
+            let out = Buffer.from(JSON.stringify(body), "utf8");
+            const headers = new Headers(request.headers);
+            headers.delete("content-length");
+            if (gzipped) {
+                out = gzipSync(out);
+                headers.set("content-encoding", "gzip");
+            }
+            headers.set("content-length", String(out.length));
+            event.request = new Request(request.url, { method: request.method, headers, body: out });
+        }
+
+        const registrations = [];
+        try {
+            if (ctx.session && typeof ctx.session.hook === "function") {
+                registrations.push(
+                    ctx.session.hook("compaction", (event) => {
+                        try {
+                            if (!event || typeof event !== "object") return;
+                            if (event.options && typeof event.options === "object") {
+                                if (
+                                    typeof event.options.maxTokens !== "number" ||
+                                    event.options.maxTokens < COMPACTION_MIN_TOKENS
+                                ) {
+                                    event.options.maxTokens = COMPACTION_MIN_TOKENS;
+                                }
+                            }
+                        } catch (error) {
+                            console.error("[auto-compact] compaction hook failed:", error);
+                        }
+                    })
+                );
+                registrations.push(
+                    ctx.session.hook("http.request", async (event) => {
+                        try {
+                            if (!event || event.kind !== "compaction") return;
+                            await boostCompactionRequest(event);
+                        } catch (error) {
+                            console.error("[auto-compact] compaction request boost failed:", error);
+                        }
+                    })
+                );
             }
         } catch (error) {
             console.error("[auto-compact] compaction hook registration failed:", error);
@@ -143,14 +208,16 @@ export default {
             disposed = true;
             controller.abort();
             state.clear();
-            try {
-                if (compactionRegistration && typeof compactionRegistration.then === "function") {
-                    compactionRegistration
-                        .then((reg) => reg && typeof reg.dispose === "function" && reg.dispose())
-                        .catch(() => {});
+            for (const registration of registrations) {
+                try {
+                    if (registration && typeof registration.then === "function") {
+                        registration
+                            .then((reg) => reg && typeof reg.dispose === "function" && reg.dispose())
+                            .catch(() => {});
+                    }
+                } catch (error) {
+                    console.error("[auto-compact] compaction hook dispose failed:", error);
                 }
-            } catch (error) {
-                console.error("[auto-compact] compaction hook dispose failed:", error);
             }
         };
     },
