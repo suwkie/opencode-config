@@ -9,6 +9,12 @@
 // 5. Events + session "retry" hook: retry transient provider failures (rate limits, websocket/transport
 //    errors) with backoff so persistent runs never stop on them.
 // 6. Event stream: soft step guard for subagent sessions (one scope reminder after subagentStepWarn steps).
+// 7. Idle nudge also stops when repeated nudges leave the workspace unchanged (wsStallNudges).
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { statSync } from "node:fs";
+import { join } from "node:path";
+
 const SENTINEL = "PERSISTENT_DONE";
 const NUDGE_DESC = "Persistent mode: continue";
 const RETRY_DESC = "Persistent mode: retry after transient error";
@@ -26,6 +32,7 @@ const BUSY_RETRY_DELAY_MS = 5000;
 const RETRY_HOOK_MAX_ATTEMPTS = 8;
 const RETRY_HOOK_MAX_DELAY_MS = 30000;
 const MAX_STALL_NUDGES = 2;
+const DEFAULT_WS_STALL_NUDGES = 3;
 const CACHE_MS = 1000;
 const DEFAULT_SUBAGENT_STEP_WARN = 45;
 const SUBAGENT_GUARD_DESC = "Subagent scope guard";
@@ -140,6 +147,35 @@ function clampInt(value, def, lo, hi) {
     return Math.min(hi, Math.max(lo, Math.floor(n)));
 }
 
+function workspaceFingerprint(dir) {
+    if (!dir) return null;
+    try {
+        const git = (args) =>
+            execFileSync("git", ["-C", dir, ...args], {
+                timeout: 3000,
+                encoding: "utf8",
+                stdio: ["ignore", "pipe", "ignore"],
+            });
+        const head = git(["rev-parse", "HEAD"]).trim();
+        const names = git(["ls-files", "-m", "-o", "--exclude-standard"])
+            .split("\n")
+            .map((x) => x.trim())
+            .filter(Boolean)
+            .slice(0, 200);
+        const parts = [head];
+        for (const rel of names) {
+            try {
+                const st = statSync(join(dir, rel));
+                parts.push(`${rel}:${st.size}:${Math.round(st.mtimeMs)}`);
+            } catch (_) {}
+        }
+        parts.push(git(["status", "--porcelain=v1"]).trim());
+        return createHash("sha1").update(parts.join("\n")).digest("hex").slice(0, 16);
+    } catch (_) {
+        return null;
+    }
+}
+
 function isRetryableError(error) {
     if (!error || typeof error !== "object") return false;
     const type = String(error.type || "").toLowerCase();
@@ -188,6 +224,7 @@ export default {
         const maxRetryAttempts = clampInt(options.maxRetryAttempts, DEFAULT_MAX_RETRY_ATTEMPTS, 1, MAX_RETRY_ATTEMPTS_CAP);
         const retryBaseMs = clampInt(options.retryBaseMs, DEFAULT_RETRY_BASE_MS, MIN_RETRY_BASE_MS, MAX_RETRY_BASE_MS);
         const subagentStepWarn = clampInt(options.subagentStepWarn, DEFAULT_SUBAGENT_STEP_WARN, 0, 10000);
+        const wsStallNudges = clampInt(options.wsStallNudges, DEFAULT_WS_STALL_NUDGES, 0, 100);
         const debug = options.debug === true;
 
         const controller = new AbortController();
@@ -587,7 +624,17 @@ export default {
 
                 let st = nudgeState.get(sid);
                 if (!st) {
-                    st = { count: 0, lastNudgeAt: 0, lastHash: "", lastUserID: null, stall: 0, capped: false, inflight: false };
+                    st = {
+                        count: 0,
+                        lastNudgeAt: 0,
+                        lastHash: "",
+                        lastUserID: null,
+                        stall: 0,
+                        capped: false,
+                        inflight: false,
+                        wsHash: null,
+                        wsStall: 0,
+                    };
                     nudgeState.set(sid, st);
                 }
                 if (st.inflight) {
@@ -609,6 +656,8 @@ export default {
                     st.lastHash = "";
                     st.stall = 0;
                     st.capped = false;
+                    st.wsHash = null;
+                    st.wsStall = 0;
                 }
 
                 const fp = fingerprint(text);
@@ -626,12 +675,29 @@ export default {
                     return;
                 }
 
-                const prev = { count: st.count, lastNudgeAt: st.lastNudgeAt, lastHash: st.lastHash, stall: st.stall };
+                const ws = wsStallNudges ? workspaceFingerprint(s.directory) : null;
+                const wsSame = ws !== null && st.wsHash === ws;
+                const nextWsStall = wsSame ? st.wsStall + 1 : 0;
+                if (ws !== null && nextWsStall >= wsStallNudges) {
+                    log("idle skip: no workspace progress", sid);
+                    return;
+                }
+
+                const prev = {
+                    count: st.count,
+                    lastNudgeAt: st.lastNudgeAt,
+                    lastHash: st.lastHash,
+                    stall: st.stall,
+                    wsHash: st.wsHash,
+                    wsStall: st.wsStall,
+                };
                 const stale = st.lastHash === fp && st.stall > 0;
                 st.count += 1;
                 st.lastNudgeAt = now();
                 st.lastHash = fp;
                 st.stall += 1;
+                st.wsHash = ws;
+                st.wsStall = nextWsStall;
                 st.inflight = true;
                 try {
                     await ctx.session.synthetic({
@@ -645,6 +711,8 @@ export default {
                     st.lastNudgeAt = prev.lastNudgeAt;
                     st.lastHash = prev.lastHash;
                     st.stall = prev.stall;
+                    st.wsHash = prev.wsHash;
+                    st.wsStall = prev.wsStall;
                     throw error;
                 } finally {
                     st.inflight = false;
